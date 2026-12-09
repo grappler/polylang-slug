@@ -115,181 +115,112 @@ function polylang_slug_unique_slug_in_language( $slug, $post_ID, $post_status, $
 add_filter( 'wp_unique_post_slug', 'polylang_slug_unique_slug_in_language', 10, 6 );
 
 /**
- * Modify the sql query to include checks for the current language.
+ * Point the main query at the post of the current language.
  *
- * @since 0.1.0
+ * Several languages may share a slug, so the slug alone does not say which post
+ * the URL means. WordPress resolves the URL first (any language); here the post
+ * with that path in the current language is looked up and the query is switched
+ * to its ID. If there is none, the query is left as WordPress resolved it.
  *
- * @global wpdb   $wpdb  WordPress database abstraction object.
+ * Replaces the approach of rewriting the SQL of get_page_by_path() with a
+ * regular expression, which broke when WordPress 7.2 changed that query.
  *
- * @param  string $query Database query.
+ * @since 0.2.4
  *
- * @return string        The modified query.
+ * @param  array $query_vars Query variables from the request.
+ *
+ * @return array             Query variables.
  */
-function polylang_slug_filter_queries( $query ) {
+function polylang_slug_resolve_request( $query_vars ) {
+	if ( is_admin() || ! function_exists( 'pll_current_language' ) || apply_filters( 'polylang_slug_disable', false, null ) ) {
+		return $query_vars;
+	}
+
+	$lang = empty( $query_vars['lang'] ) ? pll_current_language() : $query_vars['lang'];
+	if ( empty( $lang ) || ! is_string( $lang ) || false !== strpos( $lang, ',' ) ) {
+		return $query_vars;
+	}
+
+	if ( ! empty( $query_vars['pagename'] ) && empty( $query_vars['post_type'] ) ) {
+		$post_id = polylang_slug_find_post( $query_vars['pagename'], 'page', $lang );
+		if ( $post_id ) {
+			unset( $query_vars['pagename'] );
+			$query_vars['page_id'] = $post_id;
+		}
+	} elseif ( ! empty( $query_vars['name'] ) ) {
+		$post_type = empty( $query_vars['post_type'] ) ? 'post' : $query_vars['post_type'];
+		if ( is_string( $post_type ) && ! is_post_type_hierarchical( $post_type ) ) {
+			$post_id = polylang_slug_find_post( $query_vars['name'], $post_type, $lang );
+			if ( $post_id ) {
+				unset( $query_vars['name'] );
+				if ( isset( $query_vars[ $post_type ] ) && 'post' !== $post_type ) {
+					unset( $query_vars[ $post_type ] );
+				}
+				$query_vars['p'] = $post_id;
+			}
+		}
+	}
+
+	return $query_vars;
+}
+add_filter( 'request', 'polylang_slug_resolve_request', 20 );
+
+/**
+ * Find a post by its path within one language.
+ *
+ * @since 0.2.4
+ *
+ * @param  string $path      Slug, or "parent/child" path for hierarchical post types.
+ * @param  string $post_type Post type.
+ * @param  string $lang      Language slug.
+ *
+ * @return int               Post ID, 0 if not found.
+ */
+function polylang_slug_find_post( $path, $post_type, $lang ) {
+	if ( ! pll_is_translated_post_type( $post_type ) ) {
+		return 0;
+	}
+
+	// Same normalisation as get_page_by_path().
+	$path  = rawurlencode( urldecode( $path ) );
+	$path  = str_replace( array( '%2F', '%20' ), array( '/', ' ' ), $path );
+	$parts = array_map( 'sanitize_title_for_query', explode( '/', trim( $path, '/' ) ) );
+	$path  = implode( '/', $parts );
+	$slug  = end( $parts );
+	if ( '' === $slug ) {
+		return 0;
+	}
+
 	global $wpdb;
 
-	// Query for posts page, pages, attachments and hierarchical CPT. This is the only possible place to make the change. The SQL query is set in get_page_by_path()
-	$is_pages_sql = preg_match(
-		"#SELECT ID, post_name, post_parent, post_type FROM {$wpdb->posts} .*#",
-		polylang_slug_standardize_query( $query ),
-		$matches
-	);
-
-	if ( ! $is_pages_sql ) {
-		return $query;
-	}
-
-	// Check if should contine. Don't add $query polylang_slug_should_run() as $query is a SQL query.
-	if ( ! polylang_slug_should_run() ) {
-		return $query;
-	}
-
-	$lang = pll_current_language();
-	// " INNER JOIN $wpdb->term_relationships AS pll_tr ON pll_tr.object_id = ID".
+	// " INNER JOIN $wpdb->term_relationships AS pll_tr ON pll_tr.object_id = $wpdb->posts.ID".
 	$join_clause  = polylang_slug_model_post_join_clause();
-	// " AND pll_tr.term_taxonomy_id IN (" . implode(',', $languages) . ")".
+	// " AND pll_tr.term_taxonomy_id IN (...)".
 	$where_clause = polylang_slug_model_post_where_clause( $lang );
-
-	$query = preg_match(
-		"#(SELECT .* (?=FROM))(FROM .* (?=WHERE))(?:(WHERE .*(?=ORDER))|(WHERE .*$))(.*)#",
-		polylang_slug_standardize_query( $query ),
-		$matches
-	);
-
-	// Reindex array numerically $matches[3] and $matches[4] are not added together thus leaving a gap. With this $matches[5] moves up to $matches[4]
-	$matches = array_values( $matches );
-
-	// SELECT, FROM, INNER JOIN, WHERE, WHERE CLAUSE (additional), ORBER BY (if included)
-	$sql_query = $matches[1] . $matches[2] . $join_clause . $matches[3] . $where_clause . $matches[4];
-
-	/**
-	 * Disable front end query modification.
-	 *
-	 * Allows disabling front end query modification if not needed.
-	 *
-	 * @since 0.2.0
-	 *
-	 * @param string $sql_query    Database query.
-	 * @param array  $matches {
-	 *     @type string $matches[1] SELECT SQL Query.
-	 *     @type string $matches[2] FROM SQL Query.
-	 *     @type string $matches[3] WHERE SQL Query.
-	 *     @type string $matches[4] End of SQL Query (Possibly ORDER BY).
-	 * }
-	 * @param string $join_clause  INNER JOIN Polylang clause.
-	 * @param string $where_clause Additional Polylang WHERE clause.
-	 */
-	return apply_filters( 'polylang_slug_sql_query', $sql_query, $matches, $join_clause, $where_clause );
-}
-add_filter( 'query', 'polylang_slug_filter_queries' );
-
-/**
- * Extend the WHERE clause of the query.
- *
- * This allows the query to return only the posts of the current language
- *
- * @since 0.1.0
- *
- * @param  string   $where The WHERE clause of the query.
- * @param  WP_Query $query The WP_Query instance (passed by reference).
- *
- * @return string          The WHERE clause of the query.
- */
-function polylang_slug_posts_where_filter( $where, $query ) {
-	// Check if should contine.
-	if ( ! polylang_slug_should_run( $query ) ) {
-		return $where;
+	if ( '' === $join_clause || '' === $where_clause ) {
+		return 0;
 	}
 
-	$lang = empty( $query->query['lang'] ) ? pll_current_language() : $query->query['lang'];
+	$sql = "SELECT {$wpdb->posts}.ID FROM {$wpdb->posts} $join_clause
+		WHERE {$wpdb->posts}.post_name = %s AND {$wpdb->posts}.post_type = %s
+		AND {$wpdb->posts}.post_status IN ( 'publish', 'private', 'future', 'draft', 'pending' ) $where_clause
+		ORDER BY {$wpdb->posts}.ID ASC";
+	$ids = $wpdb->get_col( $wpdb->prepare( $sql, $slug, $post_type ) ); // phpcs:ignore WordPress.DB.PreparedSQL.NotPrepared -- Polylang clauses contain only integers.
+	$candidates = array_filter( array_map( 'get_post', $ids ) );
 
-	// " AND pll_tr.term_taxonomy_id IN (" . implode(',', $languages) . ")"
-	$where .= polylang_slug_model_post_where_clause( $lang  );
-
-	return $where;
-}
-add_filter( 'posts_where', 'polylang_slug_posts_where_filter', 10, 2 );
-
-/**
- * Extend the JOIN clause of the query.
- *
- * This allows the query to return only the posts of the current language
- *
- * @since 0.1.0
- *
- * @param  string   $join  The JOIN clause of the query.
- * @param  WP_Query $query The WP_Query instance (passed by reference).
- *
- * @return string          The JOIN clause of the query.
- */
-function polylang_slug_posts_join_filter( $join, $query ) {
-
-	// Check if should contine.
-	if ( ! polylang_slug_should_run( $query ) ) {
-		return $join;
+	$found = 0;
+	foreach ( $candidates as $post ) {
+		if ( is_post_type_hierarchical( $post_type ) && get_page_uri( $post ) !== $path ) {
+			continue;
+		}
+		if ( 'publish' === $post->post_status ) {
+			return (int) $post->ID;
+		}
+		if ( ! $found ) {
+			$found = (int) $post->ID;
+		}
 	}
-
-	// " INNER JOIN $wpdb->term_relationships AS pll_tr ON pll_tr.object_id = ID".
-	$join .= polylang_slug_model_post_join_clause();
-
-	return $join;
-}
-add_filter( 'posts_join', 'polylang_slug_posts_join_filter', 10, 2 );
-
-/**
- * Check if the query needs to be adapted.
- *
- * @since 0.2.0
- *
- * @param  WP_Query $query The WP_Query instance (passed by reference).
- *
- * @return bool
- */
-function polylang_slug_should_run( $query = '' ) {
-
-	/**
-	 * Disable front end query modification.
-	 *
-	 * Allows disabling front end query modification if not needed.
-	 *
-	 * @since 0.2.0
-	 *
-	 * @param bool     false  Not disabling run.
-	 * @param WP_Query $query The WP_Query instance (passed by reference).
-	 */
-
-	// Do not run in admin or if Polylang is disabled
-	$disable = apply_filters( 'polylang_slug_disable', false, $query );
-	if ( is_admin() || is_feed() || ! function_exists( 'pll_current_language' ) || $disable ) {
-		return false;
-	}
-	// The lang query should be defined if the URL contains the language
-	$lang          = empty( $query->query['lang'] ) ? pll_current_language() : $query->query['lang'];
-	// Checks if the post type is translated when doing a custom query with the post type defined
-	$is_translated = ! empty( $query->query['post_type'] ) && ! pll_is_translated_post_type( $query->query['post_type'] );
-
-	return ! ( empty( $lang ) || $is_translated );
-}
-
-/**
- * Standardize the query.
- *
- * This makes the standardized and simpler to run regex on
- *
- * @since 0.2.0
- *
- * @param  string $query Database query.
- *
- * @return string        The standardized query.
- */
-function polylang_slug_standardize_query( $query ) {
-	// Strip tabs, newlines and multiple spaces.
-	$query = str_replace(
-		array( "\t", " \n", "\n", " \r", "\r", "   ", "  " ),
-		array( '', ' ', ' ', ' ', ' ', ' ', ' ' ),
-		$query
-	);
-	return trim( $query );
+	return $found;
 }
 
 /**

@@ -74,7 +74,7 @@ function polylang_slug_unique_slug_in_language( $slug, $post_ID, $post_status, $
 	$options = get_option( 'polylang' );
 
 	// return the slug if Polylang does not return post language or has incompatable redirect setting or is not translated post type.
-	if ( empty( $lang ) || 0 === $options['force_lang'] || ! pll_is_translated_post_type( $post_type ) ) {
+	if ( empty( $lang ) || empty( $options['force_lang'] ) || ! pll_is_translated_post_type( $post_type ) ) {
 		return $slug;
 	}
 
@@ -82,6 +82,10 @@ function polylang_slug_unique_slug_in_language( $slug, $post_ID, $post_status, $
 	$join_clause  = polylang_slug_model_post_join_clause();
 	// " AND pll_tr.term_taxonomy_id IN (" . implode(',', $languages) . ")".
 	$where_clause = polylang_slug_model_post_where_clause( $lang );
+
+	if ( empty( $join_clause ) || empty( $where_clause ) ) {
+		return $slug;
+	}
 
 	// Polylang does not translate attachements - skip if it is one.
 	// @TODO Recheck this with the Polylang settings
@@ -128,39 +132,71 @@ add_filter( 'wp_unique_post_slug', 'polylang_slug_unique_slug_in_language', 10, 
 function polylang_slug_filter_queries( $query ) {
 	global $wpdb;
 
-	// Query for posts page, pages, attachments and hierarchical CPT. This is the only possible place to make the change. The SQL query is set in get_page_by_path()
+	$standardized_query = polylang_slug_standardize_query( $query );
+
+	// Query for posts page, pages, attachments and hierarchical CPT. This is the only possible place to make the change. The SQL query is set in get_page_by_path().
+	$posts_table  = preg_quote( $wpdb->posts, '#' );
 	$is_pages_sql = preg_match(
-		"#SELECT ID, post_name, post_parent, post_type FROM {$wpdb->posts} .*#",
-		polylang_slug_standardize_query( $query ),
-		$matches
+		"#^SELECT ID, post_name, post_parent, post_type FROM `?$posts_table`? #",
+		$standardized_query
 	);
 
 	if ( ! $is_pages_sql ) {
 		return $query;
 	}
 
-	// Check if should contine. Don't add $query polylang_slug_should_run() as $query is a SQL query.
+	// Avoid double-joining if Polylang or another filter already added the language join.
+	if ( false !== strpos( $standardized_query, 'pll_tr' ) ) {
+		return $query;
+	}
+
+	// Check if should continue. Don't add $query to polylang_slug_should_run() as $query is a SQL query.
 	if ( ! polylang_slug_should_run() ) {
 		return $query;
 	}
 
+	// Do not filter queries for untranslated hierarchical post types.
+	if ( function_exists( 'pll_is_translated_post_type' ) && preg_match( '#AND post_type IN \(([^)]+)\)#i', $standardized_query, $pt_match ) ) {
+		if ( preg_match_all( "#'([^']+)'#", $pt_match[1], $pt_values ) && ! empty( $pt_values[1] ) ) {
+			$queried_post_types   = $pt_values[1];
+			$non_attachment_types = array_values( array_diff( $queried_post_types, array( 'attachment' ) ) );
+			$types_to_check       = ! empty( $non_attachment_types ) ? $non_attachment_types : $queried_post_types;
+
+			if ( ! pll_is_translated_post_type( $types_to_check ) ) {
+				return $query;
+			}
+		}
+	}
+
 	$lang = pll_current_language();
-	// " INNER JOIN $wpdb->term_relationships AS pll_tr ON pll_tr.object_id = ID".
+	// " INNER JOIN $wpdb->term_relationships AS pll_tr ON pll_tr.object_id = $wpdb->posts.ID".
 	$join_clause  = polylang_slug_model_post_join_clause();
-	// " AND pll_tr.term_taxonomy_id IN (" . implode(',', $languages) . ")".
+	// " AND pll_tr.term_taxonomy_id IN ( ... )".
 	$where_clause = polylang_slug_model_post_where_clause( $lang );
 
-	$query = preg_match(
-		"#(SELECT .* (?=FROM))(FROM .* (?=WHERE))(?:(WHERE .*(?=ORDER))|(WHERE .*$))(.*)#",
-		polylang_slug_standardize_query( $query ),
-		$matches
+	if ( empty( $join_clause ) || empty( $where_clause ) ) {
+		return $query;
+	}
+
+	// Split into SELECT, FROM (including any existing JOINs), WHERE, and optional trailing clause (such as ORDER BY added in WordPress 7.2).
+	if ( ! preg_match(
+		'#^(SELECT .*? )(FROM .*?)\s+(WHERE .*?)(\s+(?:ORDER\s+BY|GROUP\s+BY|HAVING|LIMIT)\b.*)?$#i',
+		$standardized_query,
+		$parts
+	) ) {
+		return $query;
+	}
+
+	$matches = array(
+		$parts[0],
+		$parts[1],
+		$parts[2],
+		$parts[3],
+		isset( $parts[4] ) ? $parts[4] : '',
 	);
 
-	// Reindex array numerically $matches[3] and $matches[4] are not added together thus leaving a gap. With this $matches[5] moves up to $matches[4]
-	$matches = array_values( $matches );
-
-	// SELECT, FROM, INNER JOIN, WHERE, WHERE CLAUSE (additional), ORBER BY (if included)
-	$sql_query = $matches[1] . $matches[2] . $join_clause . $matches[3] . $where_clause . $matches[4];
+	// SELECT, FROM, INNER JOIN, WHERE, WHERE CLAUSE (additional), ORDER BY (if included).
+	$sql_query = $matches[1] . $matches[2] . ' ' . ltrim( $join_clause ) . ' ' . $matches[3] . ' ' . ltrim( $where_clause ) . $matches[4];
 
 	/**
 	 * Disable front end query modification.
@@ -184,6 +220,208 @@ function polylang_slug_filter_queries( $query ) {
 add_filter( 'query', 'polylang_slug_filter_queries' );
 
 /**
+ * Resolve page queries when get_page_by_path() returns a cross-language object cache entry.
+ *
+ * WordPress caches get_page_by_path() by path and post type without language context
+ * (in the 'post-queries' group since WP 6.9, 'posts' prior). On sites with a persistent
+ * object cache, a cached hit from another language or a cached miss (0) skips SQL
+ * execution and causes WP_Query to return 404.
+ *
+ * @since 0.2.4
+ *
+ * @param WP_Query $query The WP_Query instance (passed by reference).
+ */
+function polylang_slug_parse_query( $query ) {
+	if ( ! polylang_slug_should_run( $query ) ) {
+		return;
+	}
+
+	$lang = polylang_slug_get_query_lang( $query );
+	if ( empty( $lang ) || ! is_string( $lang ) || false !== strpos( $lang, ',' ) ) {
+		return;
+	}
+
+	$has_ext_cache = function_exists( 'wp_using_ext_object_cache' ) && wp_using_ext_object_cache();
+
+	// Handle hierarchical CPTs under persistent object cache before WP_Query::get_posts() calls get_page_by_path().
+	if ( empty( $query->query_vars['pagename'] ) ) {
+		if ( ! $has_ext_cache || empty( $query->query_vars['post_type'] ) || 'any' === $query->query_vars['post_type'] ) {
+			return;
+		}
+
+		foreach ( (array) $query->query_vars['post_type'] as $_post_type ) {
+			$ptype_obj = function_exists( 'get_post_type_object' ) ? get_post_type_object( $_post_type ) : null;
+			if ( ! $ptype_obj || empty( $ptype_obj->hierarchical ) || empty( $ptype_obj->query_var ) || empty( $query->query_vars[ $ptype_obj->query_var ] ) ) {
+				continue;
+			}
+			if ( ! pll_is_translated_post_type( $_post_type ) ) {
+				continue;
+			}
+
+			$cpt_post = polylang_slug_get_page_by_path_in_language( $query->query_vars[ $ptype_obj->query_var ], $lang, $_post_type );
+			if ( ! empty( $cpt_post ) ) {
+				$query->queried_object    = $cpt_post;
+				$query->queried_object_id = (int) $cpt_post->ID;
+			} else {
+				unset( $query->queried_object );
+				$query->queried_object_id = 0;
+			}
+			break;
+		}
+		return;
+	}
+
+	if ( ! empty( $query->query_vars['post_type'] ) && 'page' !== $query->query_vars['post_type'] ) {
+		return;
+	}
+
+	$needs_resolve = false;
+	if ( ! empty( $query->queried_object ) && isset( $query->queried_object->ID ) && function_exists( 'pll_get_post_language' ) ) {
+		$post_lang = pll_get_post_language( $query->queried_object->ID );
+		if ( ! empty( $post_lang ) && $post_lang !== $lang ) {
+			$needs_resolve = true;
+		}
+	} elseif ( empty( $query->queried_object ) && $has_ext_cache ) {
+		$needs_resolve = true;
+	}
+
+	if ( ! $needs_resolve ) {
+		return;
+	}
+
+	$page = polylang_slug_get_page_by_path_in_language( $query->query_vars['pagename'], $lang, 'page' );
+
+	$query->is_page           = true;
+	$query->is_single         = false;
+	$query->is_home           = false;
+	$query->is_posts_page     = false;
+	$query->is_privacy_policy = false;
+
+	if ( $page && 'attachment' === $page->post_type ) {
+		if ( preg_match( '/^[^%]*%(?:postname)%/', (string) get_option( 'permalink_structure' ) ) ) {
+			$post = polylang_slug_get_page_by_path_in_language( $query->query_vars['pagename'], $lang, 'post' );
+			if ( $post ) {
+				$page             = $post;
+				$query->is_page   = false;
+				$query->is_single = true;
+			}
+		}
+	}
+
+	if ( ! empty( $page ) ) {
+		$query->queried_object    = $page;
+		$query->queried_object_id = (int) $page->ID;
+
+		if ( 'page' === get_option( 'show_on_front' ) && get_option( 'page_for_posts' ) == $query->queried_object_id ) {
+			$query->is_page       = false;
+			$query->is_home       = true;
+			$query->is_posts_page = true;
+		}
+
+		if ( get_option( 'wp_page_for_privacy_policy' ) == $query->queried_object_id ) {
+			$query->is_privacy_policy = true;
+		}
+	} else {
+		unset( $query->queried_object );
+		// Explicitly set 0 so WP_Query::get_posts() does not re-fetch the stale cached ID from get_page_by_path().
+		$query->queried_object_id = 0;
+	}
+}
+add_action( 'parse_query', 'polylang_slug_parse_query', 1 );
+
+/**
+ * Retrieve a page given its path within a specific language, bypassing the language-blind object cache.
+ *
+ * @since 0.2.4
+ *
+ * @global wpdb $wpdb WordPress database abstraction object.
+ *
+ * @param  string       $page_path Page path.
+ * @param  string       $lang      Language slug.
+ * @param  string|array $post_type Post type or array of post types. Default 'page'.
+ *
+ * @return WP_Post|null WP_Post on success, or null on failure.
+ */
+function polylang_slug_get_page_by_path_in_language( $page_path, $lang, $post_type = 'page' ) {
+	global $wpdb;
+
+	$join_clause  = polylang_slug_model_post_join_clause();
+	$where_clause = polylang_slug_model_post_where_clause( $lang );
+
+	if ( empty( $join_clause ) || empty( $where_clause ) ) {
+		return null;
+	}
+
+	$page_path     = rawurlencode( urldecode( $page_path ) );
+	$page_path     = str_replace( '%2F', '/', $page_path );
+	$page_path     = str_replace( '%20', ' ', $page_path );
+	$parts         = explode( '/', trim( $page_path, '/' ) );
+	$parts         = array_map( 'sanitize_title_for_query', $parts );
+	$escaped_parts = esc_sql( $parts );
+
+	$in_string = "'" . implode( "','", $escaped_parts ) . "'";
+
+	if ( is_array( $post_type ) ) {
+		$post_types = $post_type;
+	} else {
+		$post_types = array( $post_type, 'attachment' );
+	}
+
+	$post_types          = esc_sql( $post_types );
+	$post_type_in_string = "'" . implode( "','", $post_types ) . "'";
+
+	$sql = "
+		SELECT ID, post_name, post_parent, post_type
+		FROM {$wpdb->posts}
+		{$join_clause}
+		WHERE post_name IN ({$in_string})
+		AND post_type IN ({$post_type_in_string})
+		{$where_clause}
+		ORDER BY
+			post_status = 'publish' DESC,
+			post_status IN ('draft', 'pending', 'auto-draft') ASC, ID ASC
+	";
+
+	$pages = $wpdb->get_results( $sql, OBJECT_K );
+
+	$revparts = array_reverse( $parts );
+	$found_id = 0;
+
+	foreach ( (array) $pages as $page ) {
+		if ( $page->post_name === $revparts[0] ) {
+			$count = 0;
+			$p     = $page;
+
+			while ( 0 !== (int) $p->post_parent && isset( $pages[ $p->post_parent ] ) ) {
+				++$count;
+				$parent = $pages[ $p->post_parent ];
+				if ( ! isset( $revparts[ $count ] ) || $parent->post_name !== $revparts[ $count ] ) {
+					break;
+				}
+				$p = $parent;
+			}
+
+			if ( 0 === (int) $p->post_parent
+				&& count( $revparts ) === $count + 1
+				&& $p->post_name === $revparts[ $count ]
+			) {
+				$found_id = (int) $page->ID;
+
+				if ( is_array( $post_type ) || $page->post_type === $post_type ) {
+					break;
+				}
+			}
+		}
+	}
+
+	if ( $found_id ) {
+		return get_post( $found_id );
+	}
+
+	return null;
+}
+
+/**
  * Extend the WHERE clause of the query.
  *
  * This allows the query to return only the posts of the current language
@@ -196,15 +434,19 @@ add_filter( 'query', 'polylang_slug_filter_queries' );
  * @return string          The WHERE clause of the query.
  */
 function polylang_slug_posts_where_filter( $where, $query ) {
-	// Check if should contine.
+	// Check if should continue.
 	if ( ! polylang_slug_should_run( $query ) ) {
 		return $where;
 	}
 
-	$lang = empty( $query->query['lang'] ) ? pll_current_language() : $query->query['lang'];
+	if ( false !== strpos( $where, 'pll_tr.term_taxonomy_id' ) ) {
+		return $where;
+	}
 
-	// " AND pll_tr.term_taxonomy_id IN (" . implode(',', $languages) . ")"
-	$where .= polylang_slug_model_post_where_clause( $lang  );
+	$lang = polylang_slug_get_query_lang( $query );
+
+	// " AND pll_tr.term_taxonomy_id IN ( ... )".
+	$where .= polylang_slug_model_post_where_clause( $lang );
 
 	return $where;
 }
@@ -223,13 +465,22 @@ add_filter( 'posts_where', 'polylang_slug_posts_where_filter', 10, 2 );
  * @return string          The JOIN clause of the query.
  */
 function polylang_slug_posts_join_filter( $join, $query ) {
-
-	// Check if should contine.
+	// Check if should continue.
 	if ( ! polylang_slug_should_run( $query ) ) {
 		return $join;
 	}
 
-	// " INNER JOIN $wpdb->term_relationships AS pll_tr ON pll_tr.object_id = ID".
+	// Avoid duplicate alias if pll_tr is already joined.
+	if ( false !== strpos( $join, 'pll_tr' ) ) {
+		return $join;
+	}
+
+	$lang = polylang_slug_get_query_lang( $query );
+	if ( '' === polylang_slug_model_post_where_clause( $lang ) ) {
+		return $join;
+	}
+
+	// " INNER JOIN $wpdb->term_relationships AS pll_tr ON pll_tr.object_id = $wpdb->posts.ID".
 	$join .= polylang_slug_model_post_join_clause();
 
 	return $join;
@@ -237,11 +488,41 @@ function polylang_slug_posts_join_filter( $join, $query ) {
 add_filter( 'posts_join', 'polylang_slug_posts_join_filter', 10, 2 );
 
 /**
+ * Determine the language to use for a query.
+ *
+ * Returns an empty string if the query explicitly requests all languages ('lang' => '' or 'all').
+ *
+ * @since 0.2.4
+ *
+ * @param  WP_Query|string $query Optional WP_Query instance.
+ *
+ * @return string|false           Language slug(s), empty string, or false.
+ */
+function polylang_slug_get_query_lang( $query = '' ) {
+	if ( is_object( $query ) ) {
+		if ( isset( $query->query['lang'] ) ) {
+			if ( '' === $query->query['lang'] || 'all' === $query->query['lang'] ) {
+				return '';
+			}
+			return $query->query['lang'];
+		}
+		if ( isset( $query->query_vars['lang'] ) && '' !== $query->query_vars['lang'] ) {
+			if ( 'all' === $query->query_vars['lang'] ) {
+				return '';
+			}
+			return $query->query_vars['lang'];
+		}
+	}
+
+	return function_exists( 'pll_current_language' ) ? pll_current_language() : '';
+}
+
+/**
  * Check if the query needs to be adapted.
  *
  * @since 0.2.0
  *
- * @param  WP_Query $query The WP_Query instance (passed by reference).
+ * @param  WP_Query|string $query The WP_Query instance (passed by reference), or empty string.
  *
  * @return bool
  */
@@ -254,27 +535,37 @@ function polylang_slug_should_run( $query = '' ) {
 	 *
 	 * @since 0.2.0
 	 *
-	 * @param bool     false  Not disabling run.
-	 * @param WP_Query $query The WP_Query instance (passed by reference).
+	 * @param bool            false  Not disabling run.
+	 * @param WP_Query|string $query The WP_Query instance (passed by reference).
 	 */
 
-	// Do not run in admin or if Polylang is disabled
+	// Do not run in admin or if Polylang is disabled.
 	$disable = apply_filters( 'polylang_slug_disable', false, $query );
 	if ( is_admin() || is_feed() || ! function_exists( 'pll_current_language' ) || $disable ) {
 		return false;
 	}
-	// The lang query should be defined if the URL contains the language
-	$lang          = empty( $query->query['lang'] ) ? pll_current_language() : $query->query['lang'];
-	// Checks if the post type is translated when doing a custom query with the post type defined
-	$is_translated = ! empty( $query->query['post_type'] ) && ! pll_is_translated_post_type( $query->query['post_type'] );
 
-	return ! ( empty( $lang ) || $is_translated );
+	// The lang query should be defined if the URL contains the language.
+	$lang = polylang_slug_get_query_lang( $query );
+
+	// Checks if the post type is translated when doing a custom query with the post type defined.
+	$post_type = '';
+	if ( is_object( $query ) ) {
+		if ( ! empty( $query->query_vars['post_type'] ) ) {
+			$post_type = $query->query_vars['post_type'];
+		} elseif ( ! empty( $query->query['post_type'] ) ) {
+			$post_type = $query->query['post_type'];
+		}
+	}
+	$is_untranslated = ! empty( $post_type ) && ! pll_is_translated_post_type( $post_type );
+
+	return ! ( empty( $lang ) || $is_untranslated );
 }
 
 /**
  * Standardize the query.
  *
- * This makes the standardized and simpler to run regex on
+ * This makes the query standardized and simpler to run regex on.
  *
  * @since 0.2.0
  *
@@ -283,13 +574,9 @@ function polylang_slug_should_run( $query = '' ) {
  * @return string        The standardized query.
  */
 function polylang_slug_standardize_query( $query ) {
-	// Strip tabs, newlines and multiple spaces.
-	$query = str_replace(
-		array( "\t", " \n", "\n", " \r", "\r", "   ", "  " ),
-		array( '', ' ', ' ', ' ', ' ', ' ', ' ' ),
-		$query
-	);
-	return trim( $query );
+	// Collapse tabs, newlines, carriage returns and multiple spaces into single spaces.
+	$standardized = preg_replace( '/\s+/', ' ', $query );
+	return trim( is_string( $standardized ) ? $standardized : $query );
 }
 
 /**
